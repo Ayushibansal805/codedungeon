@@ -8,7 +8,12 @@ import bcrypt
 import json
 import os
 import httpx
-from motor.motor_asyncio import AsyncIOMotorClient
+
+try:
+    from motor.motor_asyncio import AsyncIOMotorClient
+except ImportError:  # pragma: no cover - environment fallback
+    AsyncIOMotorClient = None
+
 from bson.objectid import ObjectId
 from dotenv import load_dotenv
 
@@ -19,6 +24,9 @@ DB_NAME = os.getenv("MONGODB_DB", "codedungeon")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 
 app = FastAPI(title="CodeDungeon API", version="1.0.0")
+app.state.mongo_client = None
+app.state.db = None
+app.state.memory_store = {"users": [], "questions": [], "dungeons": [], "levels": []}
 
 # CORS for React frontend
 # Allow the production frontend plus local dev servers (Vite default is 8080 per vite.config.ts,
@@ -126,14 +134,34 @@ class PersonalizedDungeon(BaseModel):
 
 # ============== DB STARTUP / HELPERS ==============
 
+def _get_memory_store() -> dict:
+    if not hasattr(app.state, "memory_store") or app.state.memory_store is None:
+        app.state.memory_store = {"users": [], "questions": [], "dungeons": [], "levels": []}
+    return app.state.memory_store
+
 @app.on_event("startup")
 async def startup_db_client():
-    app.state.mongo_client = AsyncIOMotorClient(MONGODB_URI)
-    app.state.db = app.state.mongo_client[DB_NAME]
+    app.state.mongo_client = None
+    app.state.db = None
+    app.state.memory_store = {"users": [], "questions": [], "dungeons": [], "levels": []}
+
+    if AsyncIOMotorClient is None:
+        return
+
+    try:
+        client = AsyncIOMotorClient(MONGODB_URI, serverSelectionTimeoutMS=2000)
+        await client.admin.command("ping")
+        app.state.mongo_client = client
+        app.state.db = client[DB_NAME]
+    except Exception:
+        app.state.mongo_client = None
+        app.state.db = None
+        app.state.memory_store = {"users": [], "questions": [], "dungeons": [], "levels": []}
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
-    app.state.mongo_client.close()
+    if getattr(app.state, "mongo_client", None):
+        app.state.mongo_client.close()
 
 def to_jsonable(value):
     """
@@ -240,54 +268,104 @@ def _user_public(user_doc: dict, dungeons_completed: int = 0, total_dungeons: in
     }
 
 async def get_user_by_username(username: str):
-    db = app.state.db
-    doc = await db.users.find_one({"username": {"$regex": f"^{username}$", "$options": "i"}})
+    if app.state.db is not None:
+        db = app.state.db
+        doc = await db.users.find_one({"username": {"$regex": f"^{username}$", "$options": "i"}})
+        return clean_doc(doc)
+
+    store = _get_memory_store()
+    doc = next((u for u in store["users"] if str(u.get("username", "")).lower() == str(username).lower()), None)
     return clean_doc(doc)
 
 async def get_user_by_id(user_id: int):
-    db = app.state.db
-    doc = await db.users.find_one({"id": user_id})
+    if app.state.db is not None:
+        db = app.state.db
+        doc = await db.users.find_one({"id": user_id})
+        return clean_doc(doc)
+
+    store = _get_memory_store()
+    doc = next((u for u in store["users"] if int(u.get("id", -1)) == int(user_id)), None)
     return clean_doc(doc)
 
 async def create_user(user_data: dict):
-    db = app.state.db
-    await db.users.insert_one(user_data)
+    if app.state.db is not None:
+        db = app.state.db
+        await db.users.insert_one(user_data)
+        return clean_doc(user_data)
+
+    store = _get_memory_store()
+    store["users"].append(user_data)
     return clean_doc(user_data)
 
 async def update_user_by_id(user_id: int, update: dict):
-    db = app.state.db
-    await db.users.update_one({"id": user_id}, {"$set": update})
+    if app.state.db is not None:
+        db = app.state.db
+        await db.users.update_one({"id": user_id}, {"$set": update})
+        return await get_user_by_id(user_id)
+
+    store = _get_memory_store()
+    for user in store["users"]:
+        if int(user.get("id", -1)) == int(user_id):
+            user.update(update)
+            break
     return await get_user_by_id(user_id)
 
 async def get_questions_from_db(filters: dict = None):
-    db = app.state.db
-    filters = filters or {}
-    cursor = db.questions.find(filters)
-    docs = [d async for d in cursor]
-    return clean_docs(docs)
+    if app.state.db is not None:
+        db = app.state.db
+        filters = filters or {}
+        cursor = db.questions.find(filters)
+        docs = [d async for d in cursor]
+        return clean_docs(docs)
+
+    store = _get_memory_store()
+    return clean_docs(store["questions"])
 
 async def get_question_by_id(question_id: int):
-    db = app.state.db
-    doc = await db.questions.find_one({"id": question_id})
+    if app.state.db is not None:
+        db = app.state.db
+        doc = await db.questions.find_one({"id": question_id})
+        return clean_doc(doc)
+
+    store = _get_memory_store()
+    doc = next((q for q in store["questions"] if int(q.get("id", -1)) == int(question_id)), None)
     return clean_doc(doc)
 
 async def get_dungeons_from_db():
-    db = app.state.db
-    docs = [d async for d in db.dungeons.find({})]
-    return clean_docs(docs)
+    if app.state.db is not None:
+        db = app.state.db
+        docs = [d async for d in db.dungeons.find({})]
+        return clean_docs(docs)
+
+    store = _get_memory_store()
+    return clean_docs(store["dungeons"])
 
 async def get_levels_from_db():
-    db = app.state.db
-    docs = [l async for l in app.state.db.levels.find({})]
-    return clean_docs(docs)
+    if app.state.db is not None:
+        db = app.state.db
+        docs = [l async for l in app.state.db.levels.find({})]
+        return clean_docs(docs)
+
+    store = _get_memory_store()
+    return clean_docs(store["levels"])
 
 async def get_dungeon_by_id(dungeon_id: int):
-    db = app.state.db
-    doc = await db.dungeons.find_one({"id": dungeon_id})
+    if app.state.db is not None:
+        db = app.state.db
+        doc = await db.dungeons.find_one({"id": dungeon_id})
+        return clean_doc(doc)
+
+    store = _get_memory_store()
+    doc = next((d for d in store["dungeons"] if int(d.get("id", -1)) == int(dungeon_id)), None)
     return clean_doc(doc)
 
 async def get_level_by_id(level_id: int):
-    doc = await app.state.db.levels.find_one({"id": level_id})
+    if app.state.db is not None:
+        doc = await app.state.db.levels.find_one({"id": level_id})
+        return clean_doc(doc)
+
+    store = _get_memory_store()
+    doc = next((l for l in store["levels"] if int(l.get("id", -1)) == int(level_id)), None)
     return clean_doc(doc)
 
 async def get_completed_dungeons_from_levels(completed_levels: List[int]) -> List[int]:
